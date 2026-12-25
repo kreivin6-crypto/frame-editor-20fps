@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: frames-20fps
+    runtime: static
+    plan: free
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      # Необязательно. Пусто — работает пароль по умолчанию (fifachka).
+      # Для нового пароля положите сюда его SHA-256 (см. README-шаги в чате).
+      - key: VITE_SITE_PASSWORD_HASH
+        sync: false
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
