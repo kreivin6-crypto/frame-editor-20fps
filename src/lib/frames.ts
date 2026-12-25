@@ -84,6 +84,7 @@ export async function grabFrame(
   width: number,
   type: 'image/jpeg' | 'image/png',
   quality: number,
+  overlay?: HTMLCanvasElement | null,
 ): Promise<Blob> {
   await seekToTime(video, time);
 
@@ -97,6 +98,7 @@ export async function grabFrame(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Браузер не дал холст для рисования');
   ctx.drawImage(video, 0, 0, w, h);
+  if (overlay) ctx.drawImage(overlay, 0, 0, w, h);
 
   return await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(

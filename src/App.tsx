@@ -16,6 +16,7 @@ import {
   isMp4ExportSupported,
   type VideoQuality,
 } from './lib/videoExport';
+import FrameEditor from './FrameEditor';
 import './styles.css';
 
 type Format = 'image/jpeg' | 'image/png';
@@ -29,6 +30,8 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const cancelRef = useRef(false);
   const thumbUrlsRef = useRef<string[]>([]);
+  const editsRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
+  const previewOverlayRef = useRef<HTMLCanvasElement | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [fileName, setFileName] = useState('');
@@ -53,6 +56,8 @@ export default function App() {
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const [playing, setPlaying] = useState(false);
+  const [editFrame, setEditFrame] = useState<number | null>(null);
+  const [editVersion, setEditVersion] = useState(0);
   const mp4Supported = useMemo(() => isMp4ExportSupported(), []);
 
   const total = useMemo(() => frameCount(duration), [duration]);
@@ -88,6 +93,9 @@ export default function App() {
     }
     cancelRef.current = true;
     clearThumbs();
+    editsRef.current.clear();
+    setEditVersion((v) => v + 1);
+    setEditFrame(null);
     setProgress(null);
     setError('');
     setNote('');
@@ -137,6 +145,26 @@ export default function App() {
       video.currentTime = frameTime(current);
     }
   }, [current, videoUrl]);
+
+  useEffect(() => {
+    const canvas = previewOverlayRef.current;
+    if (!canvas) return;
+    const overlay = editsRef.current.get(current);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    if (!overlay) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    if (canvas.width !== overlay.width || canvas.height !== overlay.height) {
+      canvas.width = overlay.width;
+      canvas.height = overlay.height;
+    }
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(overlay, 0, 0);
+  }, [current, editVersion, total]);
+
+  const currentOverlay = videoUrl ? editsRef.current.get(current) ?? null : null;
 
   useEffect(() => {
     const video = videoRef.current;
@@ -193,7 +221,15 @@ export default function App() {
       for (let i = 0; i < selectedCount; i++) {
         if (cancelRef.current) break;
         const index = start + i;
-        const blob = await grabFrame(video, canvas, frameTime(index), THUMB_WIDTH, 'image/jpeg', 0.75);
+        const blob = await grabFrame(
+          video,
+          canvas,
+          frameTime(index),
+          THUMB_WIDTH,
+          'image/jpeg',
+          0.75,
+          editsRef.current.get(index) ?? null,
+        );
         const url = URL.createObjectURL(blob);
         thumbUrlsRef.current.push(url);
         batch.push({ index, url });
@@ -233,7 +269,15 @@ export default function App() {
       for (let i = 0; i < selectedCount; i++) {
         if (cancelRef.current) break;
         const index = start + i;
-        const blob = await grabFrame(video, canvas, frameTime(index), outWidth, format, imageQuality);
+        const blob = await grabFrame(
+          video,
+          canvas,
+          frameTime(index),
+          outWidth,
+          format,
+          imageQuality,
+          editsRef.current.get(index) ?? null,
+        );
         folder?.file(`frame_${String(index).padStart(pad, '0')}.${ext}`, blob);
         setProgress({ done: i + 1, total: selectedCount, phase: 'images' });
       }
@@ -256,7 +300,15 @@ export default function App() {
     setBusy(true);
     setError('');
     try {
-      const blob = await grabFrame(video, canvas, frameTime(current), outWidth, format, imageQuality);
+      const blob = await grabFrame(
+        video,
+        canvas,
+        frameTime(current),
+        outWidth,
+        format,
+        imageQuality,
+        editsRef.current.get(current) ?? null,
+      );
       const ext = format === 'image/png' ? 'png' : 'jpg';
       downloadBlob(blob, `frame_${String(current).padStart(5, '0')}.${ext}`);
     } catch (err) {
@@ -294,6 +346,7 @@ export default function App() {
           videoQuality,
         ),
         withAudio,
+        overlays: editsRef.current,
         onProgress: (done, total, phase) => setProgress({ done, total, phase }),
         isCancelled: () => cancelRef.current,
       });
@@ -325,6 +378,54 @@ export default function App() {
 
   const setStartFromCurrent = () => setStart(clamp(current, 0, Math.max(0, end)));
   const setEndFromCurrent = () => setEnd(clamp(current, start, Math.max(0, total - 1)));
+
+  const openEditor = () => {
+    const video = videoRef.current;
+    if (!video || total <= 0) return;
+    video.pause();
+    setPlaying(false);
+    setEditFrame(current);
+  };
+
+  const updateThumb = async (index: number) => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+    if (!thumbs.some((thumb) => thumb.index === index)) return;
+    try {
+      video.pause();
+      const blob = await grabFrame(
+        video,
+        canvas,
+        frameTime(index),
+        THUMB_WIDTH,
+        'image/jpeg',
+        0.75,
+        editsRef.current.get(index) ?? null,
+      );
+      const url = URL.createObjectURL(blob);
+      thumbUrlsRef.current.push(url);
+      setThumbs((prev) =>
+        prev.map((thumb) => {
+          if (thumb.index !== index) return thumb;
+          URL.revokeObjectURL(thumb.url);
+          return { index, url };
+        }),
+      );
+    } catch {
+      /* миниатюра останется старой */
+    }
+  };
+
+  const saveEditedFrame = (overlay: HTMLCanvasElement | null) => {
+    const index = editFrame;
+    if (index === null) return;
+    if (overlay) editsRef.current.set(index, overlay);
+    else editsRef.current.delete(index);
+    setEditVersion((v) => v + 1);
+    setEditFrame(null);
+    void updateThumb(index);
+  };
 
   return (
     <div className="app">
@@ -362,14 +463,24 @@ export default function App() {
         <div className="layout">
           <section className="panel viewer">
             <div className="video-frame">
-              <video
-                ref={videoRef}
-                src={videoUrl}
-                preload="auto"
-                muted
-                playsInline
-                onEnded={() => setPlaying(false)}
-              />
+              <div
+                className="video-stage"
+                style={{ aspectRatio: size.width && size.height ? `${size.width} / ${size.height}` : '16 / 9' }}
+              >
+                <video
+                  ref={videoRef}
+                  src={videoUrl}
+                  preload="auto"
+                  muted
+                  playsInline
+                  onEnded={() => setPlaying(false)}
+                />
+                <canvas
+                  ref={previewOverlayRef}
+                  className="edit-overlay"
+                  style={{ display: currentOverlay ? 'block' : 'none' }}
+                />
+              </div>
             </div>
 
             <div className="transport">
@@ -385,12 +496,16 @@ export default function App() {
               <button onClick={saveCurrentFrame} disabled={busy}>
                 Скачать этот кадр
               </button>
+              <button onClick={openEditor} disabled={busy || total === 0} title="Карандаш и ластик">
+                ✏️ Редактировать кадр
+              </button>
             </div>
 
             <div className="readout">
               <span>
                 Кадр <strong>{current + 1}</strong> из {total || '—'}
               </span>
+              {currentOverlay && <span className="edit-badge">изменён</span>}
               <span>{formatTime(frameTime(current))}</span>
               <span className="muted">шаг {(1 / FPS).toFixed(3)} с</span>
             </div>
@@ -584,6 +699,17 @@ export default function App() {
       )}
 
       <canvas ref={canvasRef} className="hidden-canvas" />
+
+      {editFrame !== null && videoRef.current && (
+        <FrameEditor
+          key={`${fileName}-${editFrame}`}
+          video={videoRef.current}
+          frameIndex={editFrame}
+          existingOverlay={editsRef.current.get(editFrame) ?? null}
+          onSave={saveEditedFrame}
+          onCancel={() => setEditFrame(null)}
+        />
+      )}
     </div>
   );
 }

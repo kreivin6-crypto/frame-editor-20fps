@@ -15,6 +15,8 @@ export type Mp4Options = {
   height: number;
   bitrate: number;
   withAudio: boolean;
+  /** Правки кадров: прозрачные слои с рисунком, ключ — номер кадра во всём видео. */
+  overlays?: Map<number, HTMLCanvasElement> | null;
   onProgress: (done: number, total: number, phase: 'audio' | 'video') => void;
   isCancelled: () => boolean;
 };
@@ -246,7 +248,7 @@ export type Mp4Result = {
 
 /** Собирает MP4 ровно с 20 кадрами в секунду за выбранный отрезок. */
 export async function exportMp4Segment(options: Mp4Options): Promise<Mp4Result> {
-  const { video, canvas, file, startFrame, frameCount, bitrate, withAudio, onProgress, isCancelled } = options;
+  const { video, canvas, file, startFrame, frameCount, bitrate, withAudio, overlays, onProgress, isCancelled } = options;
   const width = Math.max(2, even(options.width));
   const height = Math.max(2, even(options.height));
   const startSecond = startFrame / FPS;
@@ -300,6 +302,8 @@ export async function exportMp4Segment(options: Mp4Options): Promise<Mp4Result> 
 
       await seekToTime(video, startSecond + i / FPS);
       ctx.drawImage(video, 0, 0, width, height);
+      const overlay = overlays?.get(startFrame + i);
+      if (overlay) ctx.drawImage(overlay, 0, 0, width, height);
 
       const frame = new VideoFrame(canvas, {
         timestamp: Math.round(i * FRAME_MICROS),
