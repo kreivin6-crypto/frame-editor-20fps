@@ -630,6 +630,10 @@ select {
   cursor: grab;
 }
 
+.editor-canvas.select-mode.sel-resize {
+  cursor: nwse-resize;
+}
+
 .editor-color,
 .editor-size {
   display: flex;
