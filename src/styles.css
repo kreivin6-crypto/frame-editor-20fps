@@ -618,6 +618,10 @@ select {
   cursor: move;
 }
 
+.editor-canvas.select-mode {
+  cursor: crosshair;
+}
+
 .editor-color,
 .editor-size {
   display: flex;
