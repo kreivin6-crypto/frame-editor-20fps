@@ -530,7 +530,7 @@ select {
 
 .editor-modal {
   width: min(1000px, 100%);
-  max-height: 95vh;
+  max-height: 96dvh;
   overflow: auto;
   background: var(--panel);
   border: 1px solid var(--line);
@@ -560,14 +560,16 @@ select {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
+  flex: 0 0 auto;
   min-height: 180px;
 }
 
 .editor-canvas {
   display: block;
   max-width: 100%;
+  /* Кадр вместе с кнопками всегда помещается в окно: редактор не режет холст. */
   max-height: 60vh;
+  max-height: max(200px, min(60vh, calc(96dvh - 340px)));
   width: auto;
   height: auto;
   cursor: crosshair;
