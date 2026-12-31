@@ -36,7 +36,22 @@ type PieceDrag = {
   h: number;
 };
 
-type SelHover = 'piece' | 'frame' | null;
+type PieceResize = {
+  startX: number;
+  w: number;
+  x: number;
+  y: number;
+  aspect: number;
+};
+
+type PieceMove = {
+  startX: number;
+  startY: number;
+  origX: number;
+  origY: number;
+};
+
+type SelHover = 'piece' | 'frame' | 'resize' | null;
 
 const MAX_UNDO = 10;
 const MIN_IMAGE_PERCENT = 10;
@@ -49,6 +64,13 @@ function isNearSelEdge(sel: Rect, point: { x: number; y: number }, scale: number
     sel.x + sel.w - point.x <= edge ||
     point.y - sel.y <= edge ||
     sel.y + sel.h - point.y <= edge
+  );
+}
+
+function isNearSelHandle(sel: Rect, point: { x: number; y: number }, scale: number): boolean {
+  const handle = Math.max(10 * scale, Math.max(sel.w, sel.h) * 0.08);
+  return (
+    Math.abs(point.x - (sel.x + sel.w)) <= handle && Math.abs(point.y - (sel.y + sel.h)) <= handle
   );
 }
 
@@ -79,8 +101,11 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const selStartRef = useRef<{ x: number; y: number } | null>(null);
   // Перетаскивание готовой рамки: selMoveRef хранит точку захвата и начало рамки.
   const selMoveRef = useRef<{ startX: number; startY: number; x: number; y: number } | null>(null);
-  // Вырезанный кусок кадра, который сейчас тащат мышью.
+  // Вырезанный кусок кадра. Пока он не вставлен, его можно таскать и менять размер.
   const pieceRef = useRef<PieceDrag | null>(null);
+  const pieceResizeRef = useRef<PieceResize | null>(null);
+  // Точка захвата куска мышью; не null только пока кнопка мыши зажата.
+  const pieceMoveRef = useRef<PieceMove | null>(null);
 
   const [tool, setTool] = useState<Tool>('pencil');
   const [color, setColor] = useState('#ff3b3b');
@@ -94,10 +119,12 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const [selHover, setSelHover] = useState<SelHover>(null);
 
   const chooseTool = (next: Tool) => {
+    if (next !== toolRef.current) commitPiece();
     selRef.current = null;
     selStartRef.current = null;
     selMoveRef.current = null;
-    pieceRef.current = null;
+    pieceResizeRef.current = null;
+    pieceMoveRef.current = null;
     setHasSelection(false);
     setSelHover(null);
     if (next !== toolRef.current) {
@@ -122,10 +149,10 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     ctx.drawImage(base, 0, 0);
     ctx.drawImage(overlay, 0, 0);
 
-    // Вырезанный кусок пока едет за мышью, он рисуется поверх слоя.
+    // Вырезанный кусок, пока он не вставлен, рисуется поверх слоя в своём месте и размере.
     const piece = pieceRef.current;
     if (toolRef.current === 'select' && piece) {
-      ctx.drawImage(piece.canvas, piece.x, piece.y);
+      ctx.drawImage(piece.canvas, piece.x, piece.y, piece.w, piece.h);
     }
 
     const img = imgRef.current;
@@ -158,6 +185,17 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
       ctx.setLineDash([unit * 1.5, unit * 1.2]);
       ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+      if (pieceRef.current) {
+        // Синяя точка в углу — за неё меняют размер куска.
+        const hu = Math.max(6, Math.round(Math.max(display.width, display.height) * 0.014));
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#7c9cff';
+        ctx.strokeStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(sel.x + sel.w, sel.y + sel.h, hu * 1.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
       ctx.restore();
     }
   };
@@ -231,6 +269,8 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     selStartRef.current = null;
     selMoveRef.current = null;
     pieceRef.current = null;
+    pieceResizeRef.current = null;
+    pieceMoveRef.current = null;
     setHasSelection(false);
     setSelHover(null);
     setHasImage(false);
@@ -251,38 +291,130 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     selStartRef.current = null;
     selMoveRef.current = null;
     pieceRef.current = null;
+    pieceResizeRef.current = null;
+    pieceMoveRef.current = null;
     setHasSelection(false);
     setSelHover(null);
     setHasImage(false);
     render();
   };
 
-  /** Стирает нарисованное внутри рамки: под ней снова виден исходный кадр. */
+  /** Вклеивает плавающий кусок в слой на его текущее место. */
+  const commitPiece = () => {
+    const piece = pieceRef.current;
+    const overlay = overlayRef.current;
+    const ctx = overlay?.getContext('2d');
+    if (overlay && ctx && piece) {
+      const px = Math.round(clamp(piece.x, 0, Math.max(0, overlay.width - piece.w)));
+      const py = Math.round(clamp(piece.y, 0, Math.max(0, overlay.height - piece.h)));
+      const pw = Math.max(1, Math.round(Math.min(piece.w, overlay.width - px)));
+      const ph = Math.max(1, Math.round(Math.min(piece.h, overlay.height - py)));
+      ctx.drawImage(piece.canvas, px, py, pw, ph);
+    }
+    pieceRef.current = null;
+    pieceResizeRef.current = null;
+    pieceMoveRef.current = null;
+  };
+
+  /** Вырезает участок рамки (кадр вместе с рисунком) в плавающий кусок. */
+  const cutSelected = () => {
+    const overlay = overlayRef.current;
+    const ctx = overlay?.getContext('2d');
+    const sel = selRef.current;
+    if (!overlay || !ctx || !sel) return false;
+    pushUndo();
+    const rx = clamp(Math.round(sel.x), 0, overlay.width - 1);
+    const ry = clamp(Math.round(sel.y), 0, overlay.height - 1);
+    const rw = Math.max(1, Math.min(Math.round(sel.w), overlay.width - rx));
+    const rh = Math.max(1, Math.min(Math.round(sel.h), overlay.height - ry));
+    const piece = document.createElement('canvas');
+    piece.width = rw;
+    piece.height = rh;
+    const pctx = piece.getContext('2d');
+    if (pctx) {
+      // В кусок берётся сам кадр (видео), а сверху — нарисованное в слое.
+      const baseNow = baseRef.current;
+      if (baseNow) pctx.drawImage(baseNow, rx, ry, rw, rh, 0, 0, rw, rh);
+      pctx.drawImage(overlay, rx, ry, rw, rh, 0, 0, rw, rh);
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.restore();
+    pieceRef.current = {
+      canvas: piece,
+      startX: 0,
+      startY: 0,
+      origX: rx,
+      origY: ry,
+      x: rx,
+      y: ry,
+      w: rw,
+      h: rh,
+    };
+    selRef.current = { x: rx, y: ry, w: rw, h: rh };
+    return true;
+  };
+
+  const resizePieceTo = (wishW: number) => {
+    const piece = pieceRef.current;
+    const overlay = overlayRef.current;
+    if (!piece || !overlay) return;
+    const aspect = piece.canvas.width / piece.canvas.height;
+    const maxW = Math.min(overlay.width, overlay.height * aspect);
+    const w = clamp(wishW, 16, Math.max(16, maxW));
+    const h = w / aspect;
+    const cx = piece.x + piece.w / 2;
+    const cy = piece.y + piece.h / 2;
+    const nx = clamp(cx - w / 2, 0, overlay.width - w);
+    const ny = clamp(cy - h / 2, 0, overlay.height - h);
+    pieceRef.current = { ...piece, x: nx, y: ny, w, h };
+    selRef.current = { x: nx, y: ny, w, h };
+    render();
+  };
+
+  /** Кнопки «Мельче» / «Крупнее»: сначала вырезают кусок, если он ещё не вырезан. */
+  const stepPiece = (delta: number) => {
+    if (!pieceRef.current && !cutSelected()) return;
+    const piece = pieceRef.current;
+    if (!piece) return;
+    resizePieceTo(piece.w * (1 + delta / 100));
+  };
+
+  /** Стирает нарисованное внутри рамки или выбрасывает вырезанный кусок: под ними снова виден исходный кадр. */
   const deleteSelected = () => {
     const overlay = overlayRef.current;
     const ctx = overlay?.getContext('2d');
     const sel = selRef.current;
     if (!overlay || !ctx || !sel) return;
-    pushUndo();
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.fillStyle = '#000';
-    ctx.fillRect(sel.x, sel.y, sel.w, sel.h);
-    ctx.restore();
+    if (pieceRef.current) {
+      // Кусок уже вырезан из слоя — просто выбрасываем его.
+      pieceRef.current = null;
+      pieceResizeRef.current = null;
+      pieceMoveRef.current = null;
+    } else {
+      pushUndo();
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillStyle = '#000';
+      ctx.fillRect(sel.x, sel.y, sel.w, sel.h);
+      ctx.restore();
+    }
     selRef.current = null;
     selStartRef.current = null;
     selMoveRef.current = null;
-    pieceRef.current = null;
     setHasSelection(false);
     setSelHover(null);
     render();
   };
 
   const clearSelection = () => {
+    // Вставленный кусок остаётся на кадре, снимается только рамка.
+    commitPiece();
     selRef.current = null;
     selStartRef.current = null;
     selMoveRef.current = null;
-    pieceRef.current = null;
     setHasSelection(false);
     setSelHover(null);
     render();
@@ -452,53 +584,41 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
         point.y >= current.y &&
         point.y <= current.y + current.h
       ) {
+        const pieceNow = pieceRef.current;
+        if (pieceNow) {
+          // Кусок уже вырезан: угол рамки — меняем размер, середина — тащим кусок.
+          if (isNearSelHandle(current, point, point.scale)) {
+            pieceResizeRef.current = {
+              startX: point.x,
+              w: pieceNow.w,
+              x: pieceNow.x,
+              y: pieceNow.y,
+              aspect: pieceNow.canvas.width / pieceNow.canvas.height,
+            };
+            render();
+            return;
+          }
+          pieceMoveRef.current = { startX: point.x, startY: point.y, origX: pieceNow.x, origY: pieceNow.y };
+          render();
+          return;
+        }
         if (isNearSelEdge(current, point, point.scale)) {
           // Захватили за край — двигается только рамка.
           selMoveRef.current = { startX: point.x, startY: point.y, x: current.x, y: current.y };
           render();
           return;
         }
-        // Захватили за середину — вырезаем кусок слоя и тащим его.
-        const overlayNow = overlayRef.current;
-        const ctx = overlayNow?.getContext('2d');
-        if (overlayNow && ctx) {
-          pushUndo();
-          const rx = clamp(Math.round(current.x), 0, overlayNow.width - 1);
-          const ry = clamp(Math.round(current.y), 0, overlayNow.height - 1);
-          const rw = Math.max(1, Math.min(Math.round(current.w), overlayNow.width - rx));
-          const rh = Math.max(1, Math.min(Math.round(current.h), overlayNow.height - ry));
-          const piece = document.createElement('canvas');
-          piece.width = rw;
-          piece.height = rh;
-          const pctx = piece.getContext('2d');
-          if (pctx) {
-            // В кусок берётся сам кадр (видео), а сверху — нарисованное в слое.
-            const baseNow = baseRef.current;
-            if (baseNow) pctx.drawImage(baseNow, rx, ry, rw, rh, 0, 0, rw, rh);
-            pctx.drawImage(overlayNow, rx, ry, rw, rh, 0, 0, rw, rh);
-          }
-          ctx.save();
-          ctx.globalCompositeOperation = 'destination-out';
-          ctx.fillStyle = '#000';
-          ctx.fillRect(rx, ry, rw, rh);
-          ctx.restore();
-          pieceRef.current = {
-            canvas: piece,
-            startX: point.x,
-            startY: point.y,
-            origX: rx,
-            origY: ry,
-            x: rx,
-            y: ry,
-            w: rw,
-            h: rh,
-          };
+        // Захватили за середину — вырезаем кусок кадра и тащим его.
+        if (cutSelected()) {
+          const p0 = pieceRef.current;
+          if (p0) pieceMoveRef.current = { startX: point.x, startY: point.y, origX: p0.x, origY: p0.y };
           selMoveRef.current = null;
-          selRef.current = { x: rx, y: ry, w: rw, h: rh };
           render();
           return;
         }
       }
+      // Начинаем новую рамку: прошлый плавающий кусок вклеиваем на место.
+      commitPiece();
       selMoveRef.current = null;
       selStartRef.current = { x: point.x, y: point.y };
       selRef.current = { x: point.x, y: point.y, w: 0, h: 0 };
@@ -550,12 +670,30 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const overlayForSel = overlayRef.current;
-    const piece = pieceRef.current;
-    if (toolRef.current === 'select' && piece && overlayForSel) {
+    const pieceResize = pieceResizeRef.current;
+    if (toolRef.current === 'select' && pieceResize && pieceRef.current && overlayForSel) {
       const point = getPoint(e);
       if (!point) return;
-      const nx = clamp(piece.origX + (point.x - piece.startX), 0, Math.max(0, overlayForSel.width - piece.w));
-      const ny = clamp(piece.origY + (point.y - piece.startY), 0, Math.max(0, overlayForSel.height - piece.h));
+      const p = pieceRef.current;
+      const maxW = Math.max(
+        16,
+        Math.min(overlayForSel.width - pieceResize.x, (overlayForSel.height - pieceResize.y) * pieceResize.aspect),
+      );
+      const w = clamp(pieceResize.w + (point.x - pieceResize.startX), 16, maxW);
+      const h = w / pieceResize.aspect;
+      pieceRef.current = { ...p, x: pieceResize.x, y: pieceResize.y, w, h };
+      selRef.current = { x: pieceResize.x, y: pieceResize.y, w, h };
+      render();
+      return;
+    }
+
+    const piece = pieceRef.current;
+    const pieceMove = pieceMoveRef.current;
+    if (toolRef.current === 'select' && piece && pieceMove && overlayForSel) {
+      const point = getPoint(e);
+      if (!point) return;
+      const nx = clamp(pieceMove.origX + (point.x - pieceMove.startX), 0, Math.max(0, overlayForSel.width - piece.w));
+      const ny = clamp(pieceMove.origY + (point.y - pieceMove.startY), 0, Math.max(0, overlayForSel.height - piece.h));
       pieceRef.current = { ...piece, x: nx, y: ny };
       selRef.current = { x: nx, y: ny, w: piece.w, h: piece.h };
       render();
@@ -589,7 +727,7 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     }
 
     if (toolRef.current === 'select') {
-      // Курсор: «переместить» над серединой рамки, «схватить» над её краем.
+      // Курсор: «изменить размер» над синей точкой, «переместить» в середине, «схватить» над краем рамки.
       const sel = selRef.current;
       const point = getPoint(e);
       let next: SelHover = null;
@@ -601,7 +739,11 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
         point.y >= sel.y &&
         point.y <= sel.y + sel.h
       ) {
-        next = isNearSelEdge(sel, point, point.scale) ? 'frame' : 'piece';
+        if (pieceRef.current) {
+          next = isNearSelHandle(sel, point, point.scale) ? 'resize' : 'piece';
+        } else {
+          next = isNearSelEdge(sel, point, point.scale) ? 'frame' : 'piece';
+        }
       }
       if (next !== selHover) setSelHover(next);
       return;
@@ -637,18 +779,22 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   };
 
   const endStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const piece = pieceRef.current;
-    if (piece) {
-      // Отпустили мышь — вклеиваем кусок в слой на новое место.
-      const overlay = overlayRef.current;
-      const ctx = overlay?.getContext('2d');
-      if (overlay && ctx) {
-        const px = Math.round(clamp(piece.x, 0, Math.max(0, overlay.width - piece.w)));
-        const py = Math.round(clamp(piece.y, 0, Math.max(0, overlay.height - piece.h)));
-        ctx.drawImage(piece.canvas, px, py);
-        selRef.current = { x: px, y: py, w: piece.w, h: piece.h };
+    if (pieceResizeRef.current) {
+      pieceResizeRef.current = null;
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        /* захват уже снят */
       }
-      pieceRef.current = null;
+      render();
+      return;
+    }
+    if (pieceMoveRef.current) {
+      // Отпустили мышь — кусок остаётся плавающим: его можно таскать и менять размер,
+      // пока не нажата «Снять выделение», «Удалить выделенное», «Сохранить кадр» или другой инструмент.
+      pieceMoveRef.current = null;
       try {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
@@ -714,6 +860,7 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const save = () => {
     const overlay = overlayRef.current;
     if (!overlay) return;
+    commitPiece();
     onSave(hasVisiblePixels(overlay) ? overlay : null);
   };
 
@@ -734,8 +881,8 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
             ref={displayRef}
             className={`editor-canvas ${imageMode ? 'image-mode' : ''} ${
               tool === 'select' ? 'select-mode' : ''
-            } ${tool === 'select' && selHover === 'piece' ? 'sel-move' : ''} ${
-              tool === 'select' && selHover === 'frame' ? 'sel-frame' : ''
+            } ${tool === 'select' && selHover === 'piece' ? 'sel-move' : ''            } ${tool === 'select' && selHover === 'frame' ? 'sel-frame' : ''} ${
+              tool === 'select' && selHover === 'resize' ? 'sel-resize' : ''
             }`}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
@@ -764,7 +911,7 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
           <button
             className={`tool-btn ${tool === 'select' ? 'active' : ''}`}
             onClick={() => chooseTool('select')}
-            title="Выделить прямоугольник: удалить нарисованное или перенести кусок в другое место"
+            title="Выделить прямоугольник: удалить, перенести или изменить размер куска кадра"
           >
             ▭ Рамка
           </button>
@@ -811,13 +958,20 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
               <button className="primary" onClick={deleteSelected} disabled={!hasSelection}>
                 🗑 Удалить выделенное
               </button>
+              <button className="ghost" onClick={() => stepPiece(-10)} disabled={!hasSelection} title="Уменьшить кусок">
+                ➖ Мельче
+              </button>
+              <button className="ghost" onClick={() => stepPiece(10)} disabled={!hasSelection} title="Увеличить кусок">
+                ➕ Крупнее
+              </button>
               <button className="ghost" onClick={clearSelection} disabled={!hasSelection}>
                 Снять выделение
               </button>
               <p className="hint no-gap">
                 Проведите рамку мышью по кадру. Потяните рамку за середину — кусок кадра (картинка вместе с
-                рисунком) поедет за мышью и встанет на новое место. Потяните за край рамки — сдвинется
-                только рамка. «Удалить выделенное» стирает нарисованное внутри рамки.
+                рисунком) вырежется и поедет за мышью. Пока кусок не вставлен, его размер меняют кнопки
+                «Мельче» / «Крупнее» и синяя точка в углу рамки. «Снять выделение» или смена инструмента
+                вставляют кусок на место. «Удалить выделенное» стирает кусок или нарисованное внутри рамки.
               </p>
             </>
           ) : imageMode ? (
