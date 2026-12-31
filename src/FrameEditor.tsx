@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { frameTime, seekToTime } from './lib/frames';
+import { clamp, frameTime, seekToTime } from './lib/frames';
 
-type Tool = 'pencil' | 'eraser';
+type Tool = 'pencil' | 'eraser' | 'image';
 
 type Props = {
   video: HTMLVideoElement;
@@ -11,7 +11,21 @@ type Props = {
   onCancel: () => void;
 };
 
+type PlacedImage = { el: HTMLImageElement; x: number; y: number; w: number; h: number };
+type ImageDrag = {
+  mode: 'move' | 'resize';
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  aspect: number;
+};
+
 const MAX_UNDO = 10;
+const MIN_IMAGE_PERCENT = 10;
+const MAX_IMAGE_PERCENT = 400;
 
 function hasVisiblePixels(canvas: HTMLCanvasElement): boolean {
   const ctx = canvas.getContext('2d');
@@ -29,6 +43,12 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const undoRef = useRef<ImageData[]>([]);
   const drawingRef = useRef(false);
+  const toolRef = useRef<Tool>('pencil');
+  // Вставленная картинка и слой без неё (чтобы перерисовывать картинку при перетаскивании и изменении размера).
+  const imgRef = useRef<PlacedImage | null>(null);
+  const cleanRef = useRef<ImageData | null>(null);
+  const baseImgRef = useRef<{ w: number; h: number; aspect: number } | null>(null);
+  const imgDragRef = useRef<ImageDrag | null>(null);
 
   const [tool, setTool] = useState<Tool>('pencil');
   const [color, setColor] = useState('#ff3b3b');
@@ -36,6 +56,20 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const [undoCount, setUndoCount] = useState(0);
+  const [imgPercent, setImgPercent] = useState(100);
+  const [hasImage, setHasImage] = useState(false);
+
+  const chooseTool = (next: Tool) => {
+    if (next !== toolRef.current) {
+      // Картинка уже врисована в слой: при смене инструмента она остаётся на кадре.
+      imgRef.current = null;
+      cleanRef.current = null;
+      imgDragRef.current = null;
+      setHasImage(false);
+    }
+    toolRef.current = next;
+    setTool(next);
+  };
 
   const render = () => {
     const display = displayRef.current;
@@ -47,6 +81,24 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     ctx.clearRect(0, 0, display.width, display.height);
     ctx.drawImage(base, 0, 0);
     ctx.drawImage(overlay, 0, 0);
+
+    const img = imgRef.current;
+    if (toolRef.current === 'image' && img) {
+      const unit = Math.max(6, Math.round(Math.max(display.width, display.height) * 0.014));
+      ctx.save();
+      ctx.lineWidth = Math.max(2, unit / 3);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      ctx.setLineDash([unit, unit * 0.7]);
+      ctx.strokeRect(img.x, img.y, img.w, img.h);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#7c9cff';
+      ctx.strokeStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(img.x + img.w, img.y + img.h, unit * 1.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
   };
 
   useEffect(() => {
@@ -110,6 +162,11 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     const snapshot = undoRef.current.pop();
     if (!overlay || !ctx || !snapshot) return;
     ctx.putImageData(snapshot, 0, 0);
+    // После отмены вставленная картинка считается закреплённой в слое.
+    imgRef.current = null;
+    cleanRef.current = null;
+    imgDragRef.current = null;
+    setHasImage(false);
     setUndoCount(undoRef.current.length);
     render();
   };
@@ -120,6 +177,111 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     if (!overlay || !ctx) return;
     pushUndo();
     ctx.clearRect(0, 0, overlay.width, overlay.height);
+    imgRef.current = null;
+    cleanRef.current = null;
+    imgDragRef.current = null;
+    setHasImage(false);
+    render();
+  };
+
+  /** Перерисовывает слой: рисунок без картинки + картинка в новом месте и размере. */
+  const applyImage = () => {
+    const overlay = overlayRef.current;
+    const ctx = overlay?.getContext('2d');
+    const img = imgRef.current;
+    const clean = cleanRef.current;
+    if (!overlay || !ctx || !img || !clean) return;
+    ctx.putImageData(clean, 0, 0);
+    ctx.drawImage(img.el, img.x, img.y, img.w, img.h);
+    render();
+  };
+
+  const onPickImage = (file: File | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setError('Это не картинка. Выберите PNG, JPEG, WebP или GIF.');
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const el = new Image();
+    el.onload = () => {
+      URL.revokeObjectURL(url);
+      const overlay = overlayRef.current;
+      const ctx = overlay?.getContext('2d');
+      if (!overlay || !ctx) return;
+      const natW = el.naturalWidth || 1;
+      const natH = el.naturalHeight || 1;
+      const aspect = natW / natH;
+
+      pushUndo();
+      setError('');
+      cleanRef.current = ctx.getImageData(0, 0, overlay.width, overlay.height);
+
+      let w = overlay.width * 0.5;
+      let h = w / aspect;
+      if (h > overlay.height * 0.9) {
+        h = overlay.height * 0.9;
+        w = h * aspect;
+      }
+      baseImgRef.current = { w, h, aspect };
+      imgRef.current = {
+        el,
+        x: (overlay.width - w) / 2,
+        y: (overlay.height - h) / 2,
+        w,
+        h,
+      };
+      imgDragRef.current = null;
+      toolRef.current = 'image';
+      setTool('image');
+      setImgPercent(100);
+      setHasImage(true);
+      applyImage();
+    };
+    el.onerror = () => {
+      URL.revokeObjectURL(url);
+      setError('Не удалось открыть эту картинку.');
+    };
+    el.src = url;
+  };
+
+  const resizeImageTo = (percent: number) => {
+    const img = imgRef.current;
+    const overlay = overlayRef.current;
+    const base = baseImgRef.current;
+    if (!img || !overlay || !base) return;
+    const pct = clamp(percent, MIN_IMAGE_PERCENT, MAX_IMAGE_PERCENT);
+    const cx = img.x + img.w / 2;
+    const cy = img.y + img.h / 2;
+    const w = Math.max(16, (base.w * pct) / 100);
+    const h = Math.max(16, w / base.aspect);
+    const nx = clamp(cx - w / 2, -w / 2, overlay.width - w / 2);
+    const ny = clamp(cy - h / 2, -h / 2, overlay.height - h / 2);
+    imgRef.current = { ...img, x: nx, y: ny, w, h };
+    setImgPercent(Math.round(pct));
+    applyImage();
+  };
+
+  const stepImage = (delta: number) => {
+    if (!imgRef.current) return;
+    pushUndo();
+    resizeImageTo(imgPercent + delta);
+  };
+
+  const removeImage = () => {
+    const overlay = overlayRef.current;
+    const ctx = overlay?.getContext('2d');
+    const clean = cleanRef.current;
+    if (!overlay || !ctx || !clean) return;
+    pushUndo();
+    ctx.putImageData(clean, 0, 0);
+    imgRef.current = null;
+    cleanRef.current = null;
+    imgDragRef.current = null;
+    toolRef.current = 'pencil';
+    setTool('pencil');
+    setHasImage(false);
+    setImgPercent(100);
     render();
   };
 
@@ -146,7 +308,7 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
 
     const lineWidth = Math.max(1, brushSize * scale);
     ctx.save();
-    ctx.globalCompositeOperation = tool === 'eraser' ? 'destination-out' : 'source-over';
+    ctx.globalCompositeOperation = toolRef.current === 'eraser' ? 'destination-out' : 'source-over';
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.lineWidth = lineWidth;
@@ -170,6 +332,34 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     if (!ready) return;
     const point = getPoint(e);
     if (!point) return;
+
+    const img = imgRef.current;
+    if (toolRef.current === 'image' && img && cleanRef.current) {
+      const handle = Math.max(18 * point.scale, Math.max(img.w, img.h) * 0.08);
+      const inHandle =
+        Math.abs(point.x - (img.x + img.w)) <= handle && Math.abs(point.y - (img.y + img.h)) <= handle;
+      const inside = point.x >= img.x && point.x <= img.x + img.w && point.y >= img.y && point.y <= img.y + img.h;
+      if (!inHandle && !inside) return;
+      e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        /* захват указателя недоступен */
+      }
+      pushUndo();
+      imgDragRef.current = {
+        mode: inHandle ? 'resize' : 'move',
+        startX: point.x,
+        startY: point.y,
+        x: img.x,
+        y: img.y,
+        w: img.w,
+        h: img.h,
+        aspect: img.w / img.h,
+      };
+      return;
+    }
+
     e.preventDefault();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -185,6 +375,27 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const lastPointRef = useRef<{ x: number; y: number; scale: number } | null>(null);
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = imgDragRef.current;
+    const img = imgRef.current;
+    const overlay = overlayRef.current;
+    if (drag && img && overlay) {
+      const point = getPoint(e);
+      if (!point) return;
+      if (drag.mode === 'move') {
+        const nx = clamp(drag.x + (point.x - drag.startX), -img.w / 2, overlay.width - img.w / 2);
+        const ny = clamp(drag.y + (point.y - drag.startY), -img.h / 2, overlay.height - img.h / 2);
+        imgRef.current = { ...img, x: nx, y: ny };
+      } else {
+        const w = clamp(drag.w + (point.x - drag.startX), Math.max(16, overlay.width * 0.03), overlay.width * 5);
+        const h = w / drag.aspect;
+        imgRef.current = { ...img, w, h };
+        const base = baseImgRef.current;
+        if (base) setImgPercent(Math.round(clamp((w / base.w) * 100, MIN_IMAGE_PERCENT, MAX_IMAGE_PERCENT)));
+      }
+      applyImage();
+      return;
+    }
+
     if (!drawingRef.current) return;
     const point = getPoint(e);
     const last = lastPointRef.current;
@@ -194,6 +405,17 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   };
 
   const endStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (imgDragRef.current) {
+      imgDragRef.current = null;
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        /* захват уже снят */
+      }
+      return;
+    }
     if (!drawingRef.current) return;
     drawingRef.current = false;
     lastPointRef.current = null;
@@ -212,6 +434,8 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     onSave(hasVisiblePixels(overlay) ? overlay : null);
   };
 
+  const imageMode = tool === 'image' && hasImage;
+
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Редактор кадра">
       <div className="editor-modal">
@@ -225,7 +449,7 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
         <div className="editor-canvas-wrap">
           <canvas
             ref={displayRef}
-            className="editor-canvas"
+            className={`editor-canvas ${imageMode ? 'image-mode' : ''}`}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={endStroke}
@@ -240,16 +464,28 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
         <div className="editor-tools">
           <button
             className={`tool-btn ${tool === 'pencil' ? 'active' : ''}`}
-            onClick={() => setTool('pencil')}
+            onClick={() => chooseTool('pencil')}
           >
             ✏️ Карандаш
           </button>
           <button
             className={`tool-btn ${tool === 'eraser' ? 'active' : ''}`}
-            onClick={() => setTool('eraser')}
+            onClick={() => chooseTool('eraser')}
           >
             🧽 Ластик
           </button>
+          <label className={`tool-btn tool-file ${tool === 'image' ? 'active' : ''}`}>
+            🖼 Картинка
+            <input
+              type="file"
+              accept="image/*"
+              onChange={(e) => {
+                const picked = e.target.files?.[0];
+                e.target.value = '';
+                onPickImage(picked);
+              }}
+            />
+          </label>
           <label className="editor-color">
             Цвет
             <input type="color" value={color} onChange={(e) => setColor(e.target.value)} />
@@ -273,6 +509,38 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
           <button className="primary" onClick={save} disabled={!ready}>
             Сохранить кадр
           </button>
+        </div>
+
+        <div className="editor-tools">
+          {imageMode ? (
+            <>
+              <button className="ghost" onClick={() => stepImage(-10)} title="Уменьшить картинку">
+                ➖ Уменьшить
+              </button>
+              <button className="ghost" onClick={() => stepImage(10)} title="Увеличить картинку">
+                ➕ Увеличить
+              </button>
+              <label className="editor-size">
+                Размер картинки: {imgPercent}%
+                <input
+                  type="range"
+                  min={MIN_IMAGE_PERCENT}
+                  max={MAX_IMAGE_PERCENT}
+                  value={imgPercent}
+                  onPointerDown={pushUndo}
+                  onChange={(e) => resizeImageTo(Number(e.target.value))}
+                />
+              </label>
+              <button className="ghost" onClick={removeImage}>
+                🗑 Убрать картинку
+              </button>
+            </>
+          ) : (
+            <p className="hint no-gap">
+              Картинка встанет в центр кадра. Потом её можно перетаскивать мышью, менять размер кнопками
+              «Уменьшить» / «Увеличить», ползунком или за синюю точку в углу.
+            </p>
+          )}
         </div>
 
         <p className="hint">
