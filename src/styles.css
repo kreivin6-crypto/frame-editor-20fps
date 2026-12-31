@@ -622,6 +622,14 @@ select {
   cursor: crosshair;
 }
 
+.editor-canvas.select-mode.sel-move {
+  cursor: move;
+}
+
+.editor-canvas.select-mode.sel-frame {
+  cursor: grab;
+}
+
 .editor-color,
 .editor-size {
   display: flex;
