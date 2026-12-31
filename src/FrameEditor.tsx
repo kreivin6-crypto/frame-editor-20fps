@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { clamp, frameTime, seekToTime } from './lib/frames';
 
-type Tool = 'pencil' | 'eraser' | 'image';
+type Tool = 'pencil' | 'eraser' | 'image' | 'select';
+type Rect = { x: number; y: number; w: number; h: number };
 
 type Props = {
   video: HTMLVideoElement;
@@ -49,6 +50,9 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const cleanRef = useRef<ImageData | null>(null);
   const baseImgRef = useRef<{ w: number; h: number; aspect: number } | null>(null);
   const imgDragRef = useRef<ImageDrag | null>(null);
+  // Рамка выделения: selRef — готовая рамка, selStartRef — точка, с которой тянут.
+  const selRef = useRef<Rect | null>(null);
+  const selStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const [tool, setTool] = useState<Tool>('pencil');
   const [color, setColor] = useState('#ff3b3b');
@@ -58,8 +62,12 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const [undoCount, setUndoCount] = useState(0);
   const [imgPercent, setImgPercent] = useState(100);
   const [hasImage, setHasImage] = useState(false);
+  const [hasSelection, setHasSelection] = useState(false);
 
   const chooseTool = (next: Tool) => {
+    selRef.current = null;
+    selStartRef.current = null;
+    setHasSelection(false);
     if (next !== toolRef.current) {
       // Картинка уже врисована в слой: при смене инструмента она остаётся на кадре.
       imgRef.current = null;
@@ -97,6 +105,21 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
       ctx.arc(img.x + img.w, img.y + img.h, unit * 1.3, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+      ctx.restore();
+    }
+
+    const sel = selRef.current;
+    if (toolRef.current === 'select' && sel) {
+      const unit = Math.max(4, Math.round(Math.max(display.width, display.height) * 0.008));
+      ctx.save();
+      ctx.fillStyle = 'rgba(124, 156, 255, 0.18)';
+      ctx.fillRect(sel.x, sel.y, sel.w, sel.h);
+      ctx.lineWidth = Math.max(2, unit / 2);
+      ctx.strokeStyle = '#7c9cff';
+      ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.setLineDash([unit * 1.5, unit * 1.2]);
+      ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
       ctx.restore();
     }
   };
@@ -166,6 +189,9 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     imgRef.current = null;
     cleanRef.current = null;
     imgDragRef.current = null;
+    selRef.current = null;
+    selStartRef.current = null;
+    setHasSelection(false);
     setHasImage(false);
     setUndoCount(undoRef.current.length);
     render();
@@ -180,7 +206,35 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     imgRef.current = null;
     cleanRef.current = null;
     imgDragRef.current = null;
+    selRef.current = null;
+    selStartRef.current = null;
+    setHasSelection(false);
     setHasImage(false);
+    render();
+  };
+
+  /** Стирает нарисованное внутри рамки: под ней снова виден исходный кадр. */
+  const deleteSelected = () => {
+    const overlay = overlayRef.current;
+    const ctx = overlay?.getContext('2d');
+    const sel = selRef.current;
+    if (!overlay || !ctx || !sel) return;
+    pushUndo();
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(sel.x, sel.y, sel.w, sel.h);
+    ctx.restore();
+    selRef.current = null;
+    selStartRef.current = null;
+    setHasSelection(false);
+    render();
+  };
+
+  const clearSelection = () => {
+    selRef.current = null;
+    selStartRef.current = null;
+    setHasSelection(false);
     render();
   };
 
@@ -333,6 +387,20 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
     const point = getPoint(e);
     if (!point) return;
 
+    if (toolRef.current === 'select') {
+      e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        /* захват указателя недоступен */
+      }
+      selStartRef.current = { x: point.x, y: point.y };
+      selRef.current = { x: point.x, y: point.y, w: 0, h: 0 };
+      setHasSelection(false);
+      render();
+      return;
+    }
+
     const img = imgRef.current;
     if (toolRef.current === 'image' && img && cleanRef.current) {
       const handle = Math.max(18 * point.scale, Math.max(img.w, img.h) * 0.08);
@@ -375,6 +443,20 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   const lastPointRef = useRef<{ x: number; y: number; scale: number } | null>(null);
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const selStart = selStartRef.current;
+    if (toolRef.current === 'select' && selStart) {
+      const point = getPoint(e);
+      if (!point) return;
+      selRef.current = {
+        x: Math.min(selStart.x, point.x),
+        y: Math.min(selStart.y, point.y),
+        w: Math.abs(point.x - selStart.x),
+        h: Math.abs(point.y - selStart.y),
+      };
+      render();
+      return;
+    }
+
     const drag = imgDragRef.current;
     const img = imgRef.current;
     const overlay = overlayRef.current;
@@ -405,6 +487,23 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
   };
 
   const endStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (selStartRef.current) {
+      selStartRef.current = null;
+      const overlay = overlayRef.current;
+      const minSize = Math.max(8, (overlay ? Math.max(overlay.width, overlay.height) : 720) * 0.01);
+      const sel = selRef.current;
+      if (sel && (sel.w < minSize || sel.h < minSize)) selRef.current = null;
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        /* захват уже снят */
+      }
+      setHasSelection(!!selRef.current);
+      render();
+      return;
+    }
     if (imgDragRef.current) {
       imgDragRef.current = null;
       try {
@@ -449,7 +548,7 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
         <div className="editor-canvas-wrap">
           <canvas
             ref={displayRef}
-            className={`editor-canvas ${imageMode ? 'image-mode' : ''}`}
+            className={`editor-canvas ${imageMode ? 'image-mode' : ''} ${tool === 'select' ? 'select-mode' : ''}`}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={endStroke}
@@ -473,6 +572,13 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
             onClick={() => chooseTool('eraser')}
           >
             🧽 Ластик
+          </button>
+          <button
+            className={`tool-btn ${tool === 'select' ? 'active' : ''}`}
+            onClick={() => chooseTool('select')}
+            title="Выделить прямоугольник и удалить нарисованное в нём"
+          >
+            ▭ Рамка
           </button>
           <label className={`tool-btn tool-file ${tool === 'image' ? 'active' : ''}`}>
             🖼 Картинка
@@ -512,7 +618,20 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
         </div>
 
         <div className="editor-tools">
-          {imageMode ? (
+          {tool === 'select' ? (
+            <>
+              <button className="primary" onClick={deleteSelected} disabled={!hasSelection}>
+                🗑 Удалить выделенное
+              </button>
+              <button className="ghost" onClick={clearSelection} disabled={!hasSelection}>
+                Снять выделение
+              </button>
+              <p className="hint no-gap">
+                Проведите рамку мышью по кадру, затем нажмите «Удалить выделенное» — этот участок станет
+                прозрачным, под ним снова будет виден исходный кадр.
+              </p>
+            </>
+          ) : imageMode ? (
             <>
               <button className="ghost" onClick={() => stepImage(-10)} title="Уменьшить картинку">
                 ➖ Уменьшить
@@ -544,8 +663,8 @@ export default function FrameEditor({ video, frameIndex, existingOverlay, onSave
         </div>
 
         <p className="hint">
-          Рисуйте мышью или пальцем. Ластик стирает только нарисованное: под ним снова виден исходный кадр.
-          Размер кисти указан для экрана.
+          Рисуйте мышью или пальцем. Ластик и рамка стирают только нарисованное: под ними снова виден
+          исходный кадр. Размер кисти указан для экрана.
         </p>
       </div>
     </div>
